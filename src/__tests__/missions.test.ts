@@ -4,12 +4,12 @@ import { JET_IDS } from '../aircraft/specs';
 import { type Triggers } from '../game/sim';
 import { canyonGates, crossGate, type Gate, GATE_COUNT } from '../missions/gates';
 import { loadRuns, type Run, saveRun } from '../missions/leaderboard';
-import { CanyonMission, createMission, MISS_PENALTY, MISSION_IDS, NavalMission } from '../missions/missions';
+import { CanyonMission, CarrierMission, createMission, MISS_PENALTY, MISSION_IDS, NavalMission } from '../missions/missions';
 import { neutralControls, STEP } from '../physics/flight';
 import { Canyon, lineOfSight } from '../world/terrain';
 import { playMission } from './bot';
 
-const IDLE: Triggers = { gun: false, missile: false, flares: false };
+const IDLE: Triggers = { gun: false, missile: false, flares: false, bomb: false };
 
 describe('gates', () => {
   const gate: Gate = { pos: new Vector3(0, 100, -500), normal: new Vector3(0, 0, -1), radius: 50 };
@@ -104,6 +104,10 @@ describe('combat missions', () => {
   it.each(MISSION_IDS)('ends %s when the player hits the ground', (id) => {
     const m = createMission(id, 'raptor');
     const p = m.sim.player;
+    if (m instanceof CarrierMission) {
+      m.deck.state = 'air';
+      p.pos.set(3000, 300, 0);
+    }
     p.body.vel.set(0, -400, -50);
     for (let t = 0; t < 12 && m.status === 'active'; t += STEP) {
       m.sim.step({ ...neutralControls(), pitch: -1 }, IDLE);

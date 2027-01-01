@@ -8,6 +8,8 @@ const eye = new Vector3();
 const offset = new Vector3();
 const jitter = new Quaternion();
 const axis = new Vector3();
+const swing = new Quaternion();
+const RIGHT = new Vector3(1, 0, 0);
 
 /** Camera work: chase view with lag, cockpit view, shake, and the long look at a wreck. */
 export class Director {
@@ -70,7 +72,9 @@ export class Director {
       camera.quaternion.copy(this.quat).multiply(jitter);
       camera.position.copy(eye.fromArray(sim.player.spec.eye).applyQuaternion(this.quat).add(this.pos));
     } else {
-      this.lag.slerp(this.quat, 1 - Math.exp(-5.5 * dt));
+      // In a cobra the camera stays on the flight path, so the nose swings up in the picture.
+      swing.setFromAxisAngle(RIGHT, -b.aoa * smoothstep(0.5, 0.9, b.aoa));
+      this.lag.slerp(swing.premultiply(this.quat), 1 - Math.exp(-5.5 * dt));
       this.distance = damp(this.distance, 20 + b.burner * 2.5 + pace * 2 - b.brake * 3, 2.5, dt);
       offset.set(0, 5.1, this.distance).applyQuaternion(this.lag);
       camera.position.copy(this.pos).add(offset);

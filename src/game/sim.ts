@@ -1,8 +1,11 @@
 import { Vector3 } from 'three';
+import { HumanFactors, type Persona, recruit } from '../ai/human';
 import { type AiState, Pilot, type PilotWorld } from '../ai/pilot';
 import { JETS, type JetId, type JetSpec } from '../aircraft/specs';
+import type { DeckEvent, FlightDeck } from '../carrier/deck';
 import { angleBetween, clamp, type Random, seeded } from '../core/math';
 import { type Controls, FlightBody, neutralControls, STEP } from '../physics/flight';
+import { blastDamage, Bomb, GLIDE_BOMB, impactPoint, releaseVelocity } from '../weapons/bomb';
 import {
   detectionRange,
   type Flare,
@@ -22,6 +25,7 @@ import {
   stepFlare,
   VULCAN,
 } from '../weapons/missile';
+import { ALARM, EXPOSURE, inBeam, radarRange, SWEEP } from '../weapons/radar';
 import { lineOfSight, surface, type Terrain } from '../world/terrain';
 
 export type Team = 'player' | 'enemy';
@@ -48,6 +52,9 @@ export type SimEvent =
   | { type: 'spoofed'; missile: Missile }
   | { type: 'noLock' }
   | { type: 'gate'; passed: boolean; index: number }
+  | { type: 'bomb'; pos: Vector3 }
+  | { type: 'alarm' }
+  | { type: 'deck'; event: DeckEvent }
   | { type: 'message'; text: string; tone: 'info' | 'good' | 'bad' };
 
 export class Craft implements HeatSource {
@@ -58,6 +65,7 @@ export class Craft implements HeatSource {
   missiles: number;
   flares: number;
   rounds: number;
+  bombs: number;
   target: Target | null = null;
   readonly lock: SeekerLock;
   /** Reload time left on each rail. */
@@ -83,6 +91,7 @@ export class Craft implements HeatSource {
     this.missiles = spec.missiles;
     this.flares = spec.flares;
     this.rounds = spec.rounds;
+    this.bombs = spec.bombs;
     this.signature = spec.signature;
     this.lock = new SeekerLock(seeker);
   }
@@ -104,7 +113,15 @@ export class Craft implements HeatSource {
   }
 }
 
-export type SiteKind = 'radar' | 'launcher';
+/** `radar` guides the launchers of its battery; `search` sweeps the sky and raises the alarm. */
+export type SiteKind = 'radar' | 'launcher' | 'search' | 'bunker';
+
+const SITE: Record<SiteKind, { hp: number; callsign: string; score: number }> = {
+  radar: { hp: 90, callsign: 'RADAR', score: 800 },
+  launcher: { hp: 70, callsign: 'SAM', score: 800 },
+  search: { hp: 90, callsign: 'SEARCH RADAR', score: 800 },
+  bunker: { hp: 240, callsign: 'BUNKER', score: 2500 },
+};
 
 export class Site implements HeatSource {
   readonly vel = new Vector3();
@@ -115,6 +132,8 @@ export class Site implements HeatSource {
   readonly maxHp: number;
   readonly lock = new SeekerLock(SAM_SEEKER);
   cooldown: number;
+  /** Compass angle of a search radar's beam. */
+  azimuth: number;
   readonly callsign: string;
   ace = false;
 
@@ -123,9 +142,10 @@ export class Site implements HeatSource {
     readonly battery: number,
     readonly pos: Vector3,
   ) {
-    this.hp = this.maxHp = kind === 'radar' ? 90 : 70;
+    this.hp = this.maxHp = SITE[kind].hp;
     this.cooldown = 4 + battery * 1.5;
-    this.callsign = kind === 'radar' ? 'RADAR' : 'SAM';
+    this.callsign = SITE[kind].callsign + (kind === 'bunker' ? ` ${battery + 1}` : '');
+    this.azimuth = battery * 1.7;
   }
 }
 
@@ -149,6 +169,7 @@ export interface Triggers {
   gun: boolean;
   missile: boolean;
   flares: boolean;
+  bomb: boolean;
 }
 
 export interface SimOptions {
@@ -157,6 +178,8 @@ export interface SimOptions {
   seed: number;
   jet: JetId;
   obstacles?: Box[];
+  /** Ship the player can take off from and land on. */
+  deck?: FlightDeck;
 }
 
 const nose = new Vector3();
@@ -164,6 +187,14 @@ const spot = new Vector3();
 const shot = new Vector3();
 const lead = new Vector3();
 const before = new Vector3();
+const impact = new Vector3();
+
+export interface BombSight {
+  /** Seconds the bomb would fall. */
+  time: number;
+  /** Site that the bomb would steer to, or null. */
+  site: Site | null;
+}
 
 /** Everything that flies, shoots and explodes. No rendering, so missions run in tests. */
 export class Sim implements PilotWorld {
@@ -171,17 +202,26 @@ export class Sim implements PilotWorld {
   readonly arena: number;
   readonly obstacles: Box[];
   readonly rand: Random;
+  readonly deck: FlightDeck | null;
   readonly player: Craft;
   readonly enemies: Craft[] = [];
   readonly sites: Site[] = [];
   readonly missiles: Missile[] = [];
   readonly bullets: Bullet[] = [];
   readonly flares: Flare[] = [];
+  readonly bombs: Bomb[] = [];
   readonly events: SimEvent[] = [];
   time = 0;
   score = 0;
   kills = 0;
   shots = 0;
+  bombHits = 0;
+  /** What the deck did to the player in the last step. */
+  deckEvent: DeckEvent | null = null;
+  /** Time in a search radar's beam, and seconds left of the alarm it raised. */
+  exposure = 0;
+  alarm = 0;
+  detections = 0;
   hits = 0;
   /** How far enemy seekers have got in locking the player, 0..1. */
   spike = 0;
@@ -189,11 +229,13 @@ export class Sim implements PilotWorld {
   threat: Missile | null = null;
   private readonly spare: Bullet[] = [];
   private launchGap = 0;
+  private bombTimer = 0;
 
   constructor(o: SimOptions) {
     this.terrain = o.terrain;
     this.arena = o.arena;
     this.obstacles = o.obstacles ?? [];
+    this.deck = o.deck ?? null;
     this.rand = seeded(o.seed);
     this.player = new Craft(JETS[o.jet], 'player', 'YOU', null);
   }
@@ -206,7 +248,7 @@ export class Sim implements PilotWorld {
     this.events.push({ type: 'message', text, tone });
   }
 
-  spawnEnemy(jet: JetId, callsign: string, skill: number, pos: Vector3, toward: Vector3, hp: number, ace = false): Craft {
+  spawnEnemy(jet: JetId, callsign: string, skill: number, pos: Vector3, toward: Vector3, hp: number, ace: Persona | null = null): Craft {
     const base = JETS[jet];
     // Recruits pull less and roll slower than the airframe allows.
     const frame = {
@@ -220,10 +262,10 @@ export class Sim implements PilotWorld {
       { ...base, frame, hull: hp, signature: 1, missiles: 4 + Math.round(skill * 6), flares: FLARES_PER_SALVO * Math.round(skill * 7), rounds: 9999 },
       'enemy',
       callsign,
-      new Pilot(skill, this.rand),
+      new Pilot(skill, this.rand, new HumanFactors(ace ?? recruit(skill, this.rand), this.rand)),
       { cone: 0.35, range: 4200, time: 3.1 - 1.5 * skill },
     );
-    craft.ace = ace;
+    craft.ace = ace !== null;
     craft.launchTimer = 5 + this.rand() * 6;
     spot.subVectors(toward, pos).setY(0);
     craft.body.place(pos, spot, 230);
@@ -289,6 +331,7 @@ export class Sim implements PilotWorld {
       p.firing = triggers.gun;
       if (triggers.missile) this.fireMissile(p, FOX2);
       if (triggers.flares) this.dropFlares(p);
+      if (triggers.bomb) this.dropBomb(p);
     }
     this.launchGap -= dt;
     for (const e of this.enemies) if (e.alive) this.runPilot(e, p.alive ? p.body : null, dt);
@@ -300,6 +343,8 @@ export class Sim implements PilotWorld {
       if (!e.alive && e.wreckTimer <= 0) this.enemies.splice(i, 1);
     }
     this.stepSites(dt);
+    this.stepSearch(dt);
+    this.stepBombs(dt);
     this.stepBullets(dt);
     this.stepMissiles(dt);
     for (let i = this.flares.length - 1; i >= 0; i--) if (!stepFlare(this.flares[i], dt)) this.flares.splice(i, 1);
@@ -347,16 +392,28 @@ export class Sim implements PilotWorld {
       if (c.wreckTimer <= 0) return;
       // A dead aircraft tumbles down on fire.
       c.wreckTimer -= dt;
-      b.step({ pitch: -0.2, roll: 0.9, yaw: 0.4, throttle: 0, burner: false, brake: true }, dt);
+      b.step({ pitch: -0.2, roll: 0.9, yaw: 0.4, throttle: 0, burner: false, brake: true, cobra: false }, dt);
       if (c.wreckTimer <= 0 || b.pos.y <= this.ground(b.pos.x, b.pos.z)) {
         c.wreckTimer = 0;
         this.explode(b.pos, 1.4);
       }
       return;
     }
+    const deck = c === this.player ? this.deck : null;
+    deck?.assist(b, c.controls, dt);
     b.step(c.controls, dt);
+    if (deck) {
+      const event = (this.deckEvent = deck.step(b, c.controls, dt));
+      if (event) this.events.push({ type: 'deck', event });
+      if (event?.type === 'crash') {
+        c.hp = 0;
+        this.destroy(c, null, true);
+        return;
+      }
+    }
     c.forward(nose);
-    c.lock.update(b.pos, nose, c.target, dt);
+    // A seeker finds nothing to hold on to in a concrete bunker.
+    c.lock.update(b.pos, nose, c.target instanceof Site && c.target.kind === 'bunker' ? null : c.target, dt);
     c.gunTimer -= dt;
     c.launchTimer -= dt;
     for (let i = 0; i < c.rails.length; i++) c.rails[i] = Math.max(0, c.rails[i] - dt);
@@ -500,12 +557,14 @@ export class Sim implements PilotWorld {
 
   private stepSites(dt: number): void {
     const p = this.player;
+    const searched = this.sites.some((s) => s.kind === 'search');
     for (const s of this.sites) {
       if (!s.alive || s.kind !== 'launcher') continue;
       s.cooldown -= dt;
       const radar = this.sites.some((r) => r.alive && r.kind === 'radar' && r.battery === s.battery);
       // Without its radar a launcher only has the sight on its own mount.
-      const range = detectionRange(SAM_SEEKER, p.signature) * (radar ? 1 : 0.35);
+      const cued = searched ? (this.alarm > 0 ? 1 : 0) : radar ? 1 : 0.35;
+      const range = detectionRange(SAM_SEEKER, p.signature) * cued;
       const visible =
         p.alive &&
         s.pos.distanceTo(p.pos) < range &&
@@ -526,13 +585,92 @@ export class Sim implements PilotWorld {
     }
   }
 
+  /** Turns the search radars and raises the alarm when one has held the player long enough. */
+  private stepSearch(dt: number): void {
+    const p = this.player;
+    const range = radarRange(p.spec);
+    let seen = false;
+    for (const s of this.sites) {
+      if (!s.alive || s.kind !== 'search') continue;
+      s.azimuth += SWEEP.rate * dt;
+      seen ||=
+        p.alive &&
+        inBeam(s.pos, s.azimuth, range, p.pos) &&
+        p.pos.y - this.ground(p.pos.x, p.pos.z) > CLUTTER &&
+        lineOfSight(this.terrain, spot.copy(s.pos).setY(s.pos.y + 14), p.pos);
+    }
+    this.exposure = clamp(this.exposure + (seen ? dt : -0.3 * dt), 0, EXPOSURE);
+    this.alarm = Math.max(0, this.alarm - dt);
+    if (!seen || this.exposure < EXPOSURE) return;
+    if (this.alarm === 0) {
+      this.detections++;
+      this.events.push({ type: 'alarm' });
+    }
+    this.alarm = ALARM;
+  }
+
+  /** Where a bomb dropped now would hit, or null when that is out of reach. */
+  bombSight(out: Vector3): BombSight | null {
+    const { body } = this.player;
+    const time = impactPoint(body.pos, releaseVelocity(body.vel, body.up(nose), shot), this.terrain, out);
+    if (time < 0) return null;
+    let site: Site | null = null;
+    let least = GLIDE_BOMB.capture;
+    for (const s of this.sites) {
+      const miss = Math.hypot(s.pos.x - out.x, s.pos.z - out.z);
+      if (!s.alive || miss > least) continue;
+      least = miss;
+      site = s;
+    }
+    return { time, site };
+  }
+
+  private dropBomb(c: Craft): void {
+    if (this.bombTimer > 0 || this.deck?.grounded) return;
+    const sight = c.bombs > 0 ? this.bombSight(impact) : null;
+    if (!sight) {
+      this.events.push({ type: 'noLock' });
+      return;
+    }
+    c.bombs--;
+    this.bombTimer = 0.4;
+    const aim = (sight.site ? spot.copy(sight.site.pos).setY(this.ground(sight.site.pos.x, sight.site.pos.z)) : impact).clone();
+    const b = c.body;
+    const bomb = new Bomb(b.pos.clone(), releaseVelocity(b.vel, b.up(nose), new Vector3()), aim);
+    this.bombs.push(bomb);
+    this.events.push({ type: 'bomb', pos: bomb.pos.clone() });
+  }
+
+  private stepBombs(dt: number): void {
+    this.bombTimer -= dt;
+    for (let i = this.bombs.length - 1; i >= 0; i--) {
+      const b = this.bombs[i];
+      b.step(dt);
+      const floor = this.ground(b.pos.x, b.pos.z);
+      if (b.pos.y > floor) continue;
+      b.pos.y = floor;
+      this.bombs.splice(i, 1);
+      this.explode(b.pos, 2.6);
+      let hit = false;
+      for (const s of this.sites) {
+        const damage = s.alive ? blastDamage(s.pos.distanceTo(b.pos)) : 0;
+        if (damage <= 0) continue;
+        hit = true;
+        this.hurt(s, damage, 'player', true);
+      }
+      if (hit) this.bombHits++;
+    }
+  }
+
   private explode(pos: Vector3, size: number): void {
     const water = pos.y < 12 && this.terrain.height(pos.x, pos.z) < 0;
     this.events.push({ type: 'explosion', pos: pos.clone(), size, water });
   }
 
-  private hurt(t: Target, amount: number, by: Team): void {
+  private hurt(t: Target, amount: number, by: Team, bomb = false): void {
     if (!t.alive) return;
+    // Hardened: only a bomb gets through.
+    if (t instanceof Site && t.kind === 'bunker' && !bomb) return;
     t.hp -= amount;
     if (t === this.player) this.events.push({ type: 'damage', amount });
     if (t.hp <= 0) this.destroy(t, by, false);
@@ -547,7 +685,7 @@ export class Sim implements PilotWorld {
     if (t !== this.player) {
       // An enemy that flies into the sea while being chased still counts.
       this.kills++;
-      this.score += t instanceof Site ? 800 : t.ace ? 5000 : 1000;
+      this.score += t instanceof Site ? SITE[t.kind].score : t.ace ? 5000 : 1000;
     }
   }
 
@@ -570,6 +708,7 @@ export class Sim implements PilotWorld {
     p.missiles = Math.min(p.spec.missiles, p.missiles + 8);
     p.flares = Math.min(p.spec.flares, p.flares + 16);
     p.rounds = Math.min(p.spec.rounds, p.rounds + 300);
+    p.bombs = Math.min(p.spec.bombs, p.bombs + 2);
   }
 
   get accuracy(): number {

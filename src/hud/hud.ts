@@ -2,9 +2,12 @@ import { type PerspectiveCamera, Vector3 } from 'three';
 import { clamp, DEG, FEET, headingOf, KNOTS, wrapAngle } from '../core/math';
 import { Craft, type SimEvent } from '../game/sim';
 import type { Warnings } from '../game/warnings';
-import { CanyonMission, type Mission } from '../missions/missions';
-import type { PilotStrain } from '../physics/flight';
+import { bracket, lsoCall, meatball, STRIP } from '../carrier/deck';
+import { CanyonMission, CarrierMission, type Mission, StealthMission } from '../missions/missions';
+import { ON_SPEED_AOA, type PilotStrain } from '../physics/flight';
 import type { ViewMode } from '../render/director';
+import { GLIDE_BOMB } from '../weapons/bomb';
+import { radarRange, SWEEP } from '../weapons/radar';
 
 const GREEN = '#4dffb4';
 const CYAN = '#6fe9ff';
@@ -39,6 +42,8 @@ const level = new Vector3();
 const across = new Vector3();
 const point = new Vector3();
 const nose = new Vector3();
+const rim = new Vector3();
+const carrierSpot = new Vector3();
 
 /** Short distance text: metres below 1 km, then kilometres. */
 const distanceText = (m: number): string => (m < 1000 ? `${Math.round(m / 10) * 10} M` : `${(m / 1000).toFixed(1)} KM`);
@@ -88,6 +93,8 @@ export class Hud {
       else if (e.type === 'spoofed') this.say('MISSILE DECOYED', GREEN, 1.4);
       else if (e.type === 'spark') this.hitMark = Math.max(this.hitMark, e.pos.distanceTo(mission.sim.player.target?.pos ?? e.pos) < 30 ? 0.15 : 0);
       else if (e.type === 'kill' && e.target !== mission.sim.player) this.say(`${e.target.callsign} DESTROYED`, GREEN);
+      else if (e.type === 'alarm') this.say('DETECTED BY RADAR', RED);
+      else if (e.type === 'bomb') this.say('BOMB AWAY', CYAN, 1.3);
       else if (e.type === 'gate' && e.passed && mission instanceof CanyonMission && mission.delta !== null) {
         const d = mission.delta;
         this.say(`${d > 0 ? '+' : '-'}${Math.abs(d).toFixed(2)}`, d > 0 ? RED : GREEN, 1.3);
@@ -151,6 +158,8 @@ export class Hud {
       this.symbols(f);
       g.restore();
       this.targets(f);
+      if (f.mission instanceof StealthMission) this.bombSight(f);
+      this.landingAid(f);
       this.gateMarker(f);
       this.tapes(f);
       this.threatArrow(f);
@@ -383,18 +392,154 @@ export class Hud {
     if (label) this.text(label, x - Math.cos(a) * 34 * s, y - Math.sin(a) * 26 * s, 12, color, 'center');
   }
 
+  /** The next gate, or the place a mission wants the player to go. */
   private gateMarker(f: HudFrame): void {
     const { mission } = f;
-    if (!(mission instanceof CanyonMission)) return;
-    const gate = mission.gates[mission.next];
-    if (!gate) return;
-    const range = gate.pos.distanceTo(mission.sim.player.pos);
-    const p = this.project(gate.pos, f.camera);
+    const gated = mission instanceof CanyonMission || mission instanceof CarrierMission;
+    const at = gated ? mission.gates[mission.next]?.pos : mission instanceof StealthMission ? mission.goal : null;
+    if (!at) return;
+    const name = gated ? `${mission instanceof CanyonMission ? 'GATE' : 'BEACON'} ${mission.next + 1}` : 'EXFIL';
+    const range = at.distanceTo(mission.sim.player.pos);
+    const p = this.project(at, f.camera);
     if (p.front && p.x > 0 && p.x < this.w && p.y > 0 && p.y < this.h) {
       if (range < 260) return;
-      this.text(`GATE ${mission.next + 1}`, p.x, p.y - 30 * this.s, 12, CYAN, 'center');
+      this.text(name, p.x, p.y - 30 * this.s, 12, CYAN, 'center');
       this.text(distanceText(range), p.x, p.y + 30 * this.s, 12, CYAN, 'center');
-    } else this.pointer(p, CYAN, `GATE ${mission.next + 1}`, 0.6);
+    } else this.pointer(p, CYAN, name, 0.6);
+  }
+
+  /** Where a bomb dropped now would land, with the fall line from the flight path marker. */
+  private bombSight(f: HudFrame): void {
+    const { s } = this;
+    const { sim } = f.mission;
+    const { body, bombs } = sim.player;
+    const sight = bombs > 0 ? sim.bombSight(point) : null;
+    if (!sight) return;
+    const ring = (radius: number): void => {
+      // A circle on the ground, so the reticle lies on the terrain.
+      const spots: Spot[] = [];
+      for (let i = 0; i < 24; i++) {
+        const a = (i / 24) * Math.PI * 2;
+        rim.set(point.x + Math.cos(a) * radius, 0, point.z + Math.sin(a) * radius);
+        rim.y = sim.ground(rim.x, rim.z) + 1;
+        spots.push(this.project(rim, f.camera));
+      }
+      if (spots.some((q) => !q.front)) return;
+      this.line(color, 1.8, (p) => {
+        spots.forEach((q, i) => (i ? p.lineTo(q.x, q.y) : p.moveTo(q.x, q.y)));
+        p.closePath();
+      });
+    };
+    const color = sight.site ? RED : AMBER;
+    const a = this.project(point, f.camera);
+    if (!a.front) return;
+    const m = this.project(rim.copy(body.vel).normalize(), f.camera, true);
+    this.g.globalAlpha = 0.7;
+    if (m.front) {
+      this.line(color, 1.2, (p) => {
+        p.moveTo(m.x, m.y + 7 * s);
+        p.lineTo(a.x, a.y);
+      });
+    }
+    this.g.globalAlpha = 1;
+    ring(GLIDE_BOMB.capture);
+    this.line(color, 2, (p) => {
+      p.moveTo(a.x - 15 * s, a.y);
+      p.lineTo(a.x + 15 * s, a.y);
+      p.moveTo(a.x, a.y - 15 * s);
+      p.lineTo(a.x, a.y + 15 * s);
+      p.moveTo(a.x + 8 * s, a.y);
+      p.arc(a.x, a.y, 8 * s, 0, Math.PI * 2);
+    });
+    // On the left: the target box has its text on the right.
+    this.text(sight.site ? 'DROP (B)' : 'CCIP', a.x - 42 * s, a.y - 10 * s, 14, color, 'right', 800);
+    this.text(`${sight.time.toFixed(1)} S`, a.x - 42 * s, a.y + 8 * s, 12, color, 'right');
+  }
+
+  /** Meatball, angle of attack indexer and the officer's calls for the approach to the carrier. */
+  private landingAid(f: HudFrame): void {
+    const { s, w, h, g } = this;
+    const { mission } = f;
+    if (!(mission instanceof CarrierMission)) return;
+    const { body } = mission.sim.player;
+    const a = mission.approach;
+    if (mission.deck.state === 'ready') {
+      if (this.time % 1 < 0.7) this.text(f.touch ? 'HOLD AB TO LAUNCH' : 'HOLD SHIFT TO LAUNCH', w / 2, h * 0.64, 24, AMBER, 'center', 800);
+      return;
+    }
+    if (!a || mission.next < mission.gates.length) return;
+    const mid = h / 2;
+    const lx = w / 2 - Math.min(205 * s, w * 0.3);
+    const ball = meatball(a.glide);
+    const half = 62 * s;
+    g.fillStyle = 'rgba(0, 14, 12, 0.62)';
+    g.fillRect(lx - 11 * s, mid - half - 10 * s, 22 * s, half * 2 + 20 * s);
+    // Datum lights: a centred ball is level with them.
+    g.fillStyle = GREEN;
+    for (const side of [-1, 1]) {
+      for (let i = 0; i < 3; i++) {
+        g.beginPath();
+        g.arc(lx + side * (20 + i * 11) * s, mid, 3.6 * s, 0, Math.PI * 2);
+        g.fill();
+      }
+    }
+    g.fillStyle = ball <= -0.8 ? RED : AMBER;
+    g.beginPath();
+    g.arc(lx, mid - ball * half, 9 * s, 0, Math.PI * 2);
+    g.fill();
+    // Line-up: the runway line against the centre tick.
+    const ly = mid + half + 26 * s;
+    const reach = 40 * s;
+    const off = clamp(-a.course / 3, -1, 1) * reach;
+    this.line(GREEN, 1.3, (p) => {
+      p.moveTo(lx - reach, ly);
+      p.lineTo(lx + reach, ly);
+      p.moveTo(lx, ly - 6 * s);
+      p.lineTo(lx, ly + 6 * s);
+    });
+    this.line(Math.abs(a.course) < 0.8 ? GREEN : AMBER, 3, (p) => {
+      p.moveTo(lx + off, ly - 8 * s);
+      p.lineTo(lx + off, ly + 8 * s);
+    });
+    this.text(distanceText(Math.max(0, STRIP.aim - a.along)), lx, ly + 20 * s, 12, GREEN, 'center');
+
+    // Indexer: top chevron slow, ring on speed, bottom chevron fast.
+    const ix = w / 2 + Math.min(205 * s, w * 0.3);
+    const speed = bracket(body.aoa);
+    const lamp = (on: boolean, color: string, draw: (p: Path2D) => void): void => {
+      g.globalAlpha = on ? 1 : 0.22;
+      this.line(color, on ? 4 : 2, draw);
+      g.globalAlpha = 1;
+    };
+    const chevron = (y: number, up: 1 | -1) => (p: Path2D) => {
+      p.moveTo(ix - 11 * s, y - 6 * s * up);
+      p.lineTo(ix, y + 6 * s * up);
+      p.lineTo(ix + 11 * s, y - 6 * s * up);
+    };
+    lamp(speed === 'slow', RED, chevron(mid - 32 * s, 1));
+    lamp(speed === 'on speed', AMBER, (p) => p.arc(ix, mid, 9 * s, 0, Math.PI * 2));
+    lamp(speed === 'fast', GREEN, chevron(mid + 32 * s, -1));
+    this.text(speed.toUpperCase(), ix, mid + 62 * s, 12, speed === 'on speed' ? GREEN : AMBER, 'center');
+
+    // The bracket beside the flight path marker: its centre is the approach angle of attack.
+    const m = this.project(point.copy(body.vel).normalize(), f.camera, true);
+    if (m.front) {
+      const y = m.y + clamp((body.aoa - ON_SPEED_AOA) / DEG, -5, 5) * 9 * s;
+      const x = m.x - 26 * s;
+      this.line(speed === 'on speed' ? GREEN : AMBER, 1.8, (p) => {
+        for (const d of [-14, 0, 14]) {
+          p.moveTo(x - 9 * s, y + d * s);
+          p.lineTo(x, y + d * s);
+        }
+        p.moveTo(x - 9 * s, y - 14 * s);
+        p.lineTo(x - 9 * s, y + 14 * s);
+      });
+    }
+    if (!body.gearDown) this.text('GEAR AND HOOK (G)', w / 2, h * 0.64, 22, this.time % 0.5 < 0.3 ? RED : AMBER, 'center', 800);
+    else if (a.along > -2500) {
+      const call = lsoCall(a, body.aoa);
+      this.text(call, w / 2, h * 0.64, 19, call === 'ON THE BALL' ? GREEN : call === 'WAVE OFF' ? RED : AMBER, 'center', 800);
+    }
   }
 
   private tape(x: number, value: number, step: number, perUnit: number, side: 1 | -1): void {
@@ -564,15 +709,41 @@ export class Hud {
       const d = Math.min(raw, 1) * (r - 5 * s);
       return { x: x + Math.sin(a) * d, y: y - Math.cos(a) * d, edge: raw > 1 };
     };
-    if (f.mission instanceof CanyonMission) {
+    if (f.mission instanceof CanyonMission || f.mission instanceof CarrierMission) {
       const { gates, next } = f.mission;
       gates.slice(next, next + 4).forEach((gate, i) => {
         const p = place(gate.pos);
-        if (p.edge) return;
+        if (p.edge && i > 0) return;
         g.globalAlpha = i === 0 ? 1 : 0.5;
         this.line(CYAN, 1.6, (q) => q.arc(p.x, p.y, 4 * s, 0, Math.PI * 2));
       });
       g.globalAlpha = 1;
+    }
+    // Beams of the search radars, as far as they see this aircraft.
+    const reach = (radarRange(sim.player.spec) / range) * (r - 5 * s);
+    g.fillStyle = 'rgba(255, 83, 64, 0.3)';
+    g.save();
+    g.beginPath();
+    g.arc(x, y, r, 0, Math.PI * 2);
+    g.clip();
+    for (const t of sim.sites) {
+      if (t.kind !== 'search' || !t.alive) continue;
+      const dx = t.pos.x - sim.player.pos.x;
+      const dz = t.pos.z - sim.player.pos.z;
+      const a = Math.atan2(dx, -dz) - heading;
+      const d = (Math.hypot(dx, dz) / range) * (r - 5 * s);
+      const px = x + Math.sin(a) * d;
+      const py = y - Math.cos(a) * d;
+      const beam = t.azimuth - heading - Math.PI / 2;
+      g.beginPath();
+      g.moveTo(px, py);
+      g.arc(px, py, reach, beam - SWEEP.halfWidth, beam + SWEEP.halfWidth);
+      g.fill();
+    }
+    g.restore();
+    if (f.mission.carrier) {
+      const p = place(carrierSpot.set(f.mission.carrier.x, 0, f.mission.carrier.z));
+      this.line(GREEN, 1.6, (q) => q.rect(p.x - 2 * s, p.y - 5 * s, 4 * s, 10 * s));
     }
     for (const t of sim.targets()) {
       const p = place(t.pos);
@@ -618,6 +789,10 @@ export class Hud {
     if (mission instanceof CanyonMission) {
       const d = mission.delta;
       if (d !== null) this.text(`${d > 0 ? '+' : '-'}${Math.abs(d).toFixed(2)}`, w - 22 * s, 48 * s, 14, d > 0 ? RED : GREEN, 'right');
+    } else if (mission instanceof CarrierMission) {
+      const { gear, gearDown } = p.body;
+      const moving = gear > 0 && gear < 1;
+      this.text(moving ? 'GEAR MOVING' : gearDown ? 'GEAR + HOOK DOWN' : 'GEAR UP', w - 22 * s, 48 * s, 13, moving ? AMBER : gearDown ? GREEN : CYAN, 'right');
     } else this.text(`KILLS ${sim.kills}`, w - 22 * s, 48 * s, 13, CYAN, 'right');
 
     const rows: [string, string, boolean][] = [
@@ -626,7 +801,8 @@ export class Hud {
       ['FLARE', String(p.flares), p.flares === 0],
     ];
     const right = w - 22 * s;
-    let y = f.touch ? 74 * s : h - 112 * s;
+    if (mission instanceof StealthMission) rows.unshift(['BOMB', String(p.bombs), p.bombs === 0]);
+    let y = f.touch ? 74 * s : h - (43 + 23 * rows.length) * s;
     for (const [name, value, out] of rows) {
       const color = out ? RED : GREEN;
       this.text(name, right - 88 * s, y, 13, color, 'right');
@@ -683,6 +859,9 @@ export class Hud {
     else if (k.altitude) box('PULL UP', RED);
     else if (k.stall) box('STALL', AMBER);
     else if (mission.returnTime !== null) box(`RETURN TO COMBAT AREA  ${Math.ceil(mission.returnTime)}`, AMBER);
+    else if (mission.sim.player.body.cobra) this.text('COBRA', w / 2, y, 20, AMBER, 'center', 800);
+    else if (mission.sim.alarm > 0) this.text(`DETECTED  ${Math.ceil(mission.sim.alarm)}`, w / 2, y, 20, RED, 'center', 800);
+    else if (mission.sim.exposure > 0) this.text('RADAR BEAM: GET LOW', w / 2, y, 16, AMBER, 'center', 800);
     else if (mission.sim.spike > 0) this.text(mission.sim.spike >= 1 ? 'SPIKED' : 'RADAR CONTACT', w / 2, y, 14, AMBER, 'center');
     if (k.damage && k.missile === null && blink) this.text('DAMAGE CRITICAL', w / 2, y + 24 * s, 14, RED, 'center');
   }

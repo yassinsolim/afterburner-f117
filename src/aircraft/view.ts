@@ -1,5 +1,7 @@
 import {
   AdditiveBlending,
+  BoxGeometry,
+  type BufferGeometry,
   Color,
   ConeGeometry,
   CylinderGeometry,
@@ -14,11 +16,13 @@ import {
   SphereGeometry,
   Vector3,
 } from 'three';
+import { GEAR_HEIGHT, HOOK } from '../carrier/deck';
 import { clamp, damp, smoothstep } from '../core/math';
 import type { Controls } from '../physics/flight';
 import { atmosphere, withAtmosphere } from '../render/atmosphere';
 import { noiseTexture } from '../render/noise';
 import { type FlapShape, jetShape, type Nozzle } from './models';
+import { merge } from './shapes';
 import type { JetId } from './specs';
 
 export type Livery = 'player' | 'bandit' | 'crimson';
@@ -198,6 +202,34 @@ interface Plume {
 const hot = new Color(1, 0.55, 0.22);
 const white = new Color(0.75, 0.85, 1);
 
+/** Nose wheel and main wheels: place of each leg. */
+const LEGS: [number, number][] = [
+  [0, -4.6],
+  [-2.1, 1.6],
+  [2.1, 1.6],
+];
+
+function wheelShape(): BufferGeometry {
+  return merge(
+    LEGS.flatMap(([x, z]) => {
+      const r = z < 0 ? 0.34 : 0.48;
+      return (z < 0 ? [-0.2, 0.2] : [0]).map((side) =>
+        new CylinderGeometry(r, r, z < 0 ? 0.18 : 0.36, 16).rotateZ(Math.PI / 2).translate(x + side, r - GEAR_HEIGHT, z),
+      );
+    }),
+  );
+}
+
+/** Struts and the tailhook, which reaches to the hook point of the landing model. */
+function legShape(): BufferGeometry {
+  const struts = LEGS.map(([x, z]) => new CylinderGeometry(0.1, 0.1, 1.9, 8).translate(x, 1.3 - GEAR_HEIGHT, z) as BufferGeometry);
+  const root = new Vector3(0, -0.3, 1.8);
+  const length = HOOK.distanceTo(root);
+  const hook = new CylinderGeometry(0.07, 0.07, length, 8).translate(0, -length / 2, 0);
+  hook.rotateX(-Math.atan2(HOOK.z - root.z, root.y - HOOK.y)).translate(root.x, root.y, root.z);
+  return merge([...struts, hook, new BoxGeometry(0.34, 0.16, 0.34).translate(HOOK.x, HOOK.y, HOOK.z)]);
+}
+
 /** One aircraft on screen: hull, moving surfaces, exhaust and vapour. */
 export class JetView {
   readonly root = new Group();
@@ -209,6 +241,7 @@ export class JetView {
   private readonly coneMist = mistMaterial();
   private readonly cone: Mesh;
   private readonly lights: Mesh<SphereGeometry, MeshBasicMaterial>[] = [];
+  private readonly gear = new Group();
   private shock = 0;
   private lastMach = 0;
 
@@ -270,6 +303,13 @@ export class JetView {
     this.cone.renderOrder = 9;
     this.root.add(this.cone);
 
+    const wheels = new Mesh(wheelShape(), dark);
+    const legs = new Mesh(legShape(), withAtmosphere(new MeshStandardMaterial({ color: 0xc8ccce, roughness: 0.5, metalness: 0.4 })));
+    wheels.castShadow = legs.castShadow = shadows;
+    this.gear.add(wheels, legs);
+    this.gear.visible = false;
+    this.root.add(this.gear);
+
     [0xff2020, 0x20ff50, 0xffffff].forEach((color, i) => {
       const light = new Mesh(new SphereGeometry(0.09, 8, 6), new MeshBasicMaterial({ color }));
       light.position.fromArray(shape.lights[i]);
@@ -278,7 +318,12 @@ export class JetView {
     });
   }
 
-  update(c: Controls, state: { spool: number; burner: number; g: number; mach: number; brake: number }, time: number, dt: number): void {
+  update(
+    c: Controls,
+    state: { spool: number; burner: number; g: number; mach: number; brake: number; gear: number },
+    time: number,
+    dt: number,
+  ): void {
     for (const f of this.flaps) {
       const s = f.shape;
       const want = s.pitch * c.pitch + s.roll * c.roll + s.yaw * c.yaw * Math.sign(s.pivot[0] || 1) + s.brake * state.brake;
@@ -313,6 +358,9 @@ export class JetView {
     this.coneMist.uniforms.uAmount.value = amount;
     this.cone.visible = amount > 0.01;
     this.cone.scale.setScalar(0.82 + 0.3 * (1 - this.shock));
+
+    this.gear.visible = state.gear > 0.02;
+    this.gear.scale.y = Math.max(state.gear, 0.02);
 
     const blink = time % 1.2 < 0.12;
     this.lights[2].visible = blink;

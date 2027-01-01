@@ -5,7 +5,7 @@ import { assess, type Warnings } from '../game/warnings';
 import { Hud } from '../hud/hud';
 import { type Action, Input } from '../input/input';
 import { loadRuns, saveRun } from '../missions/leaderboard';
-import { CanyonMission, createMission, type Mission } from '../missions/missions';
+import { CanyonMission, CarrierMission, createMission, type Guidance, type Mission, StealthMission } from '../missions/missions';
 import { steerToward } from '../physics/autopilot';
 import { neutralControls, PilotStrain, STEP } from '../physics/flight';
 import { Director, PhotoOrbit } from '../render/director';
@@ -42,7 +42,8 @@ export class Game {
   private readonly input: Input;
   private readonly menu: Menu;
   private readonly controls = neutralControls();
-  private readonly triggers = { gun: false, missile: false, flares: false };
+  private readonly triggers = { gun: false, missile: false, flares: false, bomb: false };
+  private readonly guide: Guidance = { path: 0, heading: null, bank: 0, power: false };
   private readonly touch = matchMedia('(pointer: coarse)').matches;
   private screen: Screen = 'loading';
   private flight: Flight | null = null;
@@ -181,6 +182,12 @@ export class Game {
       case 'flares':
         this.triggers.flares = true;
         break;
+      case 'bomb':
+        this.triggers.bomb = true;
+        break;
+      case 'gear':
+        if (flight.mission instanceof CarrierMission) flight.mission.toggleGear();
+        break;
       case 'target':
         flight.mission.sim.cycleTarget();
         break;
@@ -300,14 +307,17 @@ export class Game {
     while (flight.rest >= STEP) {
       flight.rest -= STEP;
       triggers.gun = this.input.gun && mission.status === 'active';
-      if (mission.status === 'active') this.input.resolve(player.body, controls);
-      else {
+      if (mission.status === 'active') {
+        const landing = mission instanceof CarrierMission && player.body.gearDown;
+        this.input.resolve(player.body, controls, landing ? mission.guidance(this.guide) : null);
+      } else {
         // Hands off: climb away.
         player.body.forward(ahead).setY(0).normalize().y = 0.35;
+        controls.cobra = false;
         steerToward(player.body, ahead, controls);
       }
       sim.step(controls, triggers);
-      triggers.missile = triggers.flares = false;
+      triggers.missile = triggers.flares = triggers.bomb = false;
       mission.update();
       strain.step(player.alive ? player.body.g : 1, STEP);
     }
@@ -349,7 +359,7 @@ export class Game {
     const { sim } = mission;
     const { player } = sim;
     const b = player.body;
-    const goal = mission instanceof CanyonMission ? mission.gates[mission.next]?.pos : player.target?.pos;
+    const goal = mission.goal ?? player.target?.pos;
     const data: Record<string, string> = {
       speed: b.airspeed.toFixed(1),
       altitude: b.pos.y.toFixed(1),
@@ -362,6 +372,11 @@ export class Game {
       rounds: String(player.rounds),
       missiles: String(player.missiles),
       flares: String(player.flares),
+      bombs: String(player.bombs),
+      cobra: String(b.cobra),
+      aoa: (b.aoa / DEG).toFixed(1),
+      alarm: sim.alarm.toFixed(1),
+      detections: String(sim.detections),
       lock: player.lock.state,
       target: player.target?.callsign ?? '',
       view: director.mode,
@@ -371,7 +386,27 @@ export class Game {
       range: '',
       turn: '',
       climb: '',
+      heading: (headingOf(b.forward(nose)) / DEG).toFixed(1),
+      bank: (b.bank / DEG).toFixed(1),
+      path: (Math.asin(b.vel.y / Math.max(b.airspeed, 1)) / DEG).toFixed(1),
+      sight: '',
     };
+    if (sim.sites.length > 0) {
+      const sight = sim.bombSight(ahead);
+      if (sight) data.sight = sight.site?.callsign ?? 'GROUND';
+    }
+    if (mission instanceof CarrierMission) {
+      const a = mission.approach;
+      Object.assign(data, {
+        deck: mission.deck.state,
+        gear: b.gear.toFixed(2),
+        wire: String(mission.deck.wire),
+        bolters: String(mission.bolters),
+        glide: a ? a.glide.toFixed(2) : '',
+        lineup: a ? a.lineup.toFixed(1) : '',
+          along: a ? a.along.toFixed(0) : '',
+      });
+    }
     if (goal) {
       data.range = goal.distanceTo(b.pos).toFixed(0);
       // Turn and climb from the present heading to the target, or to the course two seconds ahead.
@@ -401,7 +436,13 @@ export class Game {
         rows.push(['Time', `${mission.time.toFixed(2)} s`], ['Penalties', `${mission.penalty} s`]);
         if (place !== null) rows.push(['Leaderboard', place === 1 ? 'New best' : `Place ${place}`]);
       }
+    } else if (mission instanceof CarrierMission) {
+      rows.push(['Beacons', `${mission.passed.filter(Boolean).length} of ${mission.gates.length}`], ['Bolters', String(mission.bolters)]);
+      if (mission.grade) rows.push(['Landing', mission.grade.title], ['LSO grade', mission.grade.mark]);
     } else {
+      if (mission instanceof StealthMission) {
+        rows.push(['Bunkers', `${4 - mission.bunkers} of 4`], ['Times detected', String(sim.detections)]);
+      }
       rows.push(['Kills', String(sim.kills)], ['Gun accuracy', `${Math.round(sim.accuracy * 100)}%`]);
       rows.push(['Flight time', `${Math.floor(sim.time / 60)}:${String(Math.floor(sim.time % 60)).padStart(2, '0')}`]);
     }

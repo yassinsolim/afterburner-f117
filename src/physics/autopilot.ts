@@ -1,6 +1,7 @@
 import { Quaternion, Vector3 } from 'three';
 import { clamp, DEG, GRAVITY, lerp, smoothstep, wrapAngle } from '../core/math';
-import type { Controls, FlightBody } from './flight';
+import { density } from './atmosphere';
+import { type Controls, dragCoefficient, FLAP_LIFT, type FlightBody, GEAR_DRAG, ON_SPEED_AOA, onSpeed } from './flight';
 
 const local = new Vector3();
 const inverse = new Quaternion();
@@ -61,4 +62,44 @@ export function noviceAssist(body: FlightBody, out: Controls): void {
   const limited = pitchAngle * stick > 0 ? stick * (1 - smoothstep(55 * DEG, 75 * DEG, Math.abs(pitchAngle))) : stick;
   const push = limited > 0 ? limited : limited * Math.max(0, Math.cos(bank));
   out.pitch = clamp(push + hold * (1 - Math.max(0, stick)) + level, -1, 1);
+}
+
+/** Flight path change of a full stick deflection on the approach. */
+const PATH_TRIM = 3.5 * DEG;
+
+/**
+ * Novice controls with the gear down: the stick sets the flight path instead of the nose, as in the
+ * landing mode of a real carrier jet. `path` is the path flown hands-off, radians, `heading` the
+ * compass angle to come back to, or null to keep the wings level, and `fullBank` the bank of a full turn.
+ */
+export function approachAssist(body: FlightBody, path: number, heading: number | null, fullBank: number, out: Controls): void {
+  const { liftSlope } = body.frame;
+  const speed = Math.max(body.airspeed, 40);
+  const bank = body.bank;
+  const course = Math.atan2(body.vel.x, -body.vel.z);
+  const settle = heading === null ? 0 : clamp(wrapAngle(heading - course) * 3, -0.4, 0.4);
+  const wanted = (out.roll === 0 ? settle : out.roll) * fullBank;
+  out.roll = clamp(wrapAngle(wanted - bank) * 2.5 - body.rollRate * 0.3, -1, 1);
+
+  const now = Math.asin(clamp(body.vel.y / speed, -1, 1));
+  const target = path + out.pitch * (path < 0 ? PATH_TRIM : 3 * PATH_TRIM);
+  // Nose angle that flies the target path, corrected by the error of the path itself.
+  const tilt = Math.max(Math.cos(bank), 0.5);
+  const load = (onSpeed(body.frame, body.pos.y) / speed) ** 2 / tilt;
+  const aoa = clamp(((ON_SPEED_AOA * liftSlope + FLAP_LIFT) * load - FLAP_LIFT) / liftSlope, -0.05, 0.24);
+  const nose = target + aoa * tilt + clamp(target - now, -0.12, 0.12);
+  const hold = (GRAVITY * Math.tan(Math.abs(bank)) * Math.sin(Math.abs(bank))) / speed;
+  out.pitch = clamp(((nose - body.pitchAngle) * 3 + hold) / Math.max(body.maxPitchRate, 0.05), -1, 1);
+}
+
+/** Throttle and airbrake that hold the approach speed. */
+export function autoThrottle(body: FlightBody, out: Controls): void {
+  const f = body.frame;
+  const speed = Math.max(body.airspeed, 40);
+  const excess = speed - onSpeed(f, body.pos.y);
+  const qs = 0.5 * density(body.pos.y) * speed * speed * f.wingArea;
+  const drag = qs * (dragCoefficient(f, body.aoa, body.mach, body.brake) + GEAR_DRAG);
+  const climb = (f.mass * GRAVITY * body.vel.y) / speed;
+  out.throttle = clamp((drag + climb - f.mass * 0.6 * excess) / f.militaryThrust, 0, 1);
+  out.brake ||= excess > (body.brake > 0.5 ? 4 : 12);
 }
