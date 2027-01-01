@@ -152,7 +152,8 @@ body.touch[data-screen='flying'] #touch { display: block; }
   .tools { top: auto; bottom: calc(176px + env(safe-area-inset-bottom)); left: auto; right: 12px; translate: none; }
 }
 @media (max-height: 560px) and (min-width: 621px) {
-  #menu { justify-content: flex-start; gap: 6px; padding: 10px 24px 0; width: min(540px, 64%); }
+  /* The buttons stick to the bottom: scrolling to a field must not stop behind them. */
+  #menu { justify-content: flex-start; gap: 6px; padding: 10px 24px 0; width: min(540px, 64%); scroll-padding-bottom: 72px; }
   #menu header { display: flex; align-items: baseline; gap: 10px; }
   #setup { gap: 6px; font-size: 14px; }
   #setup legend { margin-bottom: 2px; }

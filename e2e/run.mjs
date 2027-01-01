@@ -1,6 +1,7 @@
 // Plays the built game in Chromium with real key presses.
 //   npm run build && npm run e2e
 //   URL=https://... npm run e2e     tests a deployed copy
+//   SOFTWARE=1 npm run e2e     renders without the GPU, as CI does
 //   SHOTS=dir                       where the screenshots go (default: shots)
 import { createServer } from 'node:http';
 import { mkdir, readFile } from 'node:fs/promises';
@@ -41,7 +42,7 @@ function check(name, ok, detail = '') {
 
 const browser = await chromium.launch({
   channel: 'chromium',
-  args: process.platform === 'win32' ? ['--use-angle=d3d11', '--ignore-gpu-blocklist'] : ['--enable-unsafe-swiftshader'],
+  args: process.platform === 'win32' && !process.env.SOFTWARE ? ['--use-angle=d3d11', '--ignore-gpu-blocklist'] : ['--enable-unsafe-swiftshader'],
 });
 const problems = [];
 const requests = new Set();
