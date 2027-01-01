@@ -51,6 +51,8 @@ async function open(options, settings = {}) {
   const page = await context.newPage();
   page.setDefaultTimeout(90000);
   page.on('console', (m) => {
+    // The game never reads pixels back. Screenshots do, and the software driver warns about it.
+    if (software && m.text().includes('GPU stall due to ReadPixels')) return;
     if (m.type() === 'error' || m.type() === 'warning') problems.push(`console ${m.type()}: ${m.text()}`);
   });
   page.on('pageerror', (e) => problems.push(`page: ${e.message}`));
