@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#071014" />
+    <meta name="description" content="Jet combat in the browser: three procedural stealth fighters, three missions, no downloads." />
+    <title>Afterburner: Stealth Strike</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23071014'/%3E%3Cpath d='M16 4l3 10 9 8-9-2-1 6h-4l-1-6-9 2 9-8z' fill='%234dffb4'/%3E%3C/svg%3E" />
+    <script type="module" src="/src/main.ts"></script>
+  </head>
+  <body data-screen="loading">
+    <canvas id="view" tabindex="-1" aria-label="Flight view"></canvas>
+    <canvas id="hud" aria-hidden="true"></canvas>
+
+    <div id="touch" aria-label="Touch controls">
+      <div id="lever" aria-label="Throttle"><i></i></div>
+      <div id="stick" aria-label="Flight stick"><i></i></div>
+      <div class="tools">
+        <button type="button" data-tap="target">TGT</button>
+        <button type="button" data-tap="camera">CAM</button>
+        <button type="button" data-tap="pause">II</button>
+      </div>
+      <div class="fire">
+        <button type="button" data-hold="brake">BRK</button>
+        <button type="button" data-tap="flares">FLR</button>
+        <button type="button" data-hold="burner">AB</button>
+        <button type="button" data-tap="missile">MSL</button>
+        <button type="button" data-hold="gun" class="big">GUN</button>
+      </div>
+    </div>
+
+    <main id="menu" class="screen">
+      <header>
+        <h1>Afterburner</h1>
+        <p>Stealth Strike</p>
+      </header>
+      <form id="setup">
+        <fieldset id="jets"><legend>Aircraft</legend></fieldset>
+        <p id="jet-blurb"></p>
+        <dl id="ratings"></dl>
+        <fieldset id="missions"><legend>Mission</legend></fieldset>
+        <p id="mission-brief"></p>
+        <ol id="board" aria-label="Best canyon times"></ol>
+        <div class="row">
+          <button type="submit" class="primary" id="launch">Launch</button>
+          <button type="button" data-open="options">Options</button>
+          <button type="button" data-open="controls">Controls</button>
+        </div>
+      </form>
+    </main>
+
+    <section id="loading" class="screen" role="status"><p>Loading</p></section>
+
+    <section id="paused" class="screen panel" aria-labelledby="paused-title">
+      <h2 id="paused-title">Paused</h2>
+      <button type="button" class="primary" id="resume">Resume</button>
+      <button type="button" data-do="restart">Restart</button>
+      <button type="button" data-open="options">Options</button>
+      <button type="button" data-open="controls">Controls</button>
+      <button type="button" data-do="quit">Main menu</button>
+    </section>
+
+    <section id="debrief" class="screen panel" aria-labelledby="debrief-title">
+      <h2 id="debrief-title"></h2>
+      <p id="debrief-reason"></p>
+      <dl id="debrief-stats"></dl>
+      <button type="button" class="primary" data-do="restart">Fly again</button>
+      <button type="button" data-do="quit">Main menu</button>
+    </section>
+
+    <section id="photo" class="screen" aria-label="Photo mode">
+      <p>Drag to orbit, scroll or pinch to zoom</p>
+      <button type="button" class="primary" id="save-photo">Save picture</button>
+      <button type="button" id="leave-photo">Back to flight</button>
+    </section>
+
+    <dialog id="options" aria-labelledby="options-title">
+      <h2 id="options-title">Options</h2>
+      <label>Flight controls
+        <select id="scheme">
+          <option value="novice">Novice: turn and self-level</option>
+          <option value="expert">Expert: direct roll and pitch</option>
+        </select>
+      </label>
+      <label class="check"><input type="checkbox" id="mouse-aim" /> Fly with the mouse</label>
+      <label class="check"><input type="checkbox" id="invert" /> Invert pitch</label>
+      <label>Volume <input type="range" id="volume" min="0" max="1" step="0.05" /></label>
+      <label>Graphics
+        <select id="quality">
+          <option value="high">High</option>
+          <option value="medium">Medium</option>
+          <option value="low">Low</option>
+        </select>
+      </label>
+      <p class="note" id="quality-note" hidden>The page reloads when you close this, to apply the graphics setting.</p>
+      <form method="dialog"><button type="submit" class="primary">Done</button></form>
+    </dialog>
+
+    <dialog id="controls" aria-labelledby="controls-title">
+      <h2 id="controls-title">Controls</h2>
+      <table>
+        <thead><tr><th></th><th>Keyboard, mouse</th><th>Gamepad</th></tr></thead>
+        <tbody>
+          <tr><th>Pitch</th><td><kbd>W</kbd> down, <kbd>S</kbd> up</td><td>Left stick</td></tr>
+          <tr><th>Turn, roll</th><td><kbd>A</kbd> <kbd>D</kbd></td><td>Left stick</td></tr>
+          <tr><th>Yaw</th><td><kbd>Q</kbd> <kbd>E</kbd></td><td>Right stick</td></tr>
+          <tr><th>Throttle</th><td><kbd>R</kbd> <kbd>V</kbd> or wheel</td><td>Right stick</td></tr>
+          <tr><th>Afterburner</th><td><kbd>Shift</kbd></td><td>A or RB</td></tr>
+          <tr><th>Airbrake</th><td><kbd>Ctrl</kbd> or <kbd>Z</kbd></td><td>LT</td></tr>
+          <tr><th>Cannon</th><td><kbd>Space</kbd> or left click</td><td>RT</td></tr>
+          <tr><th>Missile</th><td><kbd>F</kbd> or right click</td><td>B</td></tr>
+          <tr><th>Flares</th><td><kbd>X</kbd></td><td>LB</td></tr>
+          <tr><th>Next target</th><td><kbd>T</kbd></td><td>Y</td></tr>
+          <tr><th>Camera</th><td><kbd>C</kbd></td><td>Right stick click</td></tr>
+          <tr><th>Mouse flight</th><td><kbd>M</kbd></td><td></td></tr>
+          <tr><th>Photo mode</th><td><kbd>P</kbd></td><td>X</td></tr>
+          <tr><th>Pause</th><td><kbd>Esc</kbd></td><td>Start</td></tr>
+        </tbody>
+      </table>
+      <p class="note">In a browser window <kbd>Ctrl</kbd>+<kbd>W</kbd> closes the tab. Use <kbd>Z</kbd> to brake while you push the nose down.</p>
+      <form method="dialog"><button type="submit" class="primary">Done</button></form>
+    </dialog>
+  </body>
+</html>
