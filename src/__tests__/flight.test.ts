@@ -4,7 +4,7 @@ import { JET_IDS, JETS } from '../aircraft/specs';
 import { DEG, headingOf, wrapAngle } from '../core/math';
 import { density, machNumber, speedOfSound } from '../physics/atmosphere';
 import { noviceAssist, steerToward } from '../physics/autopilot';
-import { type Controls, dragCoefficient, FlightBody, liftCoefficient, neutralControls, PilotStrain, STEP, stallSpeed } from '../physics/flight';
+import { COBRA_SPEED, type Controls, dragCoefficient, FlightBody, liftCoefficient, neutralControls, PilotStrain, STEP, stallSpeed } from '../physics/flight';
 
 const NORTH = new Vector3(0, 0, -1);
 
@@ -105,7 +105,8 @@ describe('attitude', () => {
   it('stays a unit rotation after minutes of mixed input', () => {
     const b = fly('felon', 6000, 260);
     for (let i = 0; i < 120 / STEP; i++) {
-      b.step({ pitch: Math.sin(i * 0.011), roll: Math.cos(i * 0.007), yaw: Math.sin(i * 0.003), throttle: 1, burner: true, brake: false }, STEP);
+      const c = { ...neutralControls(), pitch: Math.sin(i * 0.011), roll: Math.cos(i * 0.007), yaw: Math.sin(i * 0.003), throttle: 1, burner: true };
+      b.step(c, STEP);
     }
     expect(b.quat.length()).toBeCloseTo(1, 9);
     expect(b.pos.toArray().every(Number.isFinite)).toBe(true);
@@ -155,17 +156,28 @@ describe('flight', () => {
     expect(b.airspeed).toBeGreaterThan(stallSpeed(b.frame, b.pos.y));
   });
 
-  it('swings the nose past the stall as far as each jet allows', () => {
-    const swing = (id: (typeof JET_IDS)[number]): number => {
-      const b = fly(id, 3000, 200);
-      let aoa = 0;
-      run(b, 2, { pitch: 1, brake: true, throttle: 1 }, () => (aoa = Math.max(aoa, b.aoa)));
-      return aoa / DEG;
-    };
-    expect(swing('felon')).toBeGreaterThan(70);
-    expect(swing('raptor')).toBeGreaterThan(40);
-    expect(swing('raptor')).toBeLessThan(60);
-    expect(swing('nighthawk')).toBeLessThan(30);
+  it('flips the nose 70 to 95 degrees past the airflow in a cobra, and comes back to fly', () => {
+    for (const how of [{ cobra: true }, { pitch: 1, brake: true }]) {
+      for (const id of JET_IDS) {
+        const b = fly(id, 3000, 180);
+        let aoa = 0;
+        run(b, 2, { ...how, throttle: 1 }, () => (aoa = Math.max(aoa, b.aoa)));
+        expect(aoa / DEG).toBeGreaterThan(70);
+        expect(aoa / DEG).toBeLessThan(95);
+        expect(b.airspeed).toBeLessThan(130);
+        run(b, 8, { throttle: 1, burner: true });
+        expect(b.cobra || b.stalled).toBe(false);
+        expect(Math.abs(b.aoa) / DEG).toBeLessThan(20);
+      }
+    }
+  });
+
+  it('refuses a cobra above 380 knots', () => {
+    const b = fly('felon', 3000, COBRA_SPEED + 30);
+    let aoa = 0;
+    run(b, 0.3, { cobra: true, throttle: 1 }, () => (aoa = Math.max(aoa, b.aoa)));
+    expect(b.cobra).toBe(false);
+    expect(aoa / DEG).toBeLessThan(35);
   });
 
   it('takes only the Raptor to Mach 2 without the burner', () => {

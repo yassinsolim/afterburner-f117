@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="theme-color" content="#071014" />
-    <meta name="description" content="Jet combat in the browser: three procedural stealth fighters, three missions, no downloads." />
+    <meta name="description" content="Jet combat in the browser: three procedural stealth fighters, five missions, carrier landings, no downloads." />
     <title>Afterburner: Stealth Strike</title>
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23071014'/%3E%3Cpath d='M16 4l3 10 9 8-9-2-1 6h-4l-1-6-9 2 9-8z' fill='%234dffb4'/%3E%3C/svg%3E" />
     <script type="module" src="/src/main.ts"></script>
@@ -18,10 +18,13 @@
       <div id="stick" aria-label="Flight stick"><i></i></div>
       <div class="tools">
         <button type="button" data-tap="target">TGT</button>
+        <button type="button" data-tap="gear">GEAR</button>
         <button type="button" data-tap="camera">CAM</button>
         <button type="button" data-tap="pause">II</button>
       </div>
       <div class="fire">
+        <button type="button" data-tap="bomb">BMB</button>
+        <button type="button" data-hold="cobra">CBR</button>
         <button type="button" data-hold="brake">BRK</button>
         <button type="button" data-tap="flares">FLR</button>
         <button type="button" data-hold="burner">AB</button>
@@ -105,11 +108,14 @@
           <tr><th>Pitch</th><td><kbd>W</kbd> down, <kbd>S</kbd> up</td><td>Left stick</td></tr>
           <tr><th>Turn, roll</th><td><kbd>A</kbd> <kbd>D</kbd></td><td>Left stick</td></tr>
           <tr><th>Yaw</th><td><kbd>Q</kbd> <kbd>E</kbd></td><td>Right stick</td></tr>
-          <tr><th>Throttle</th><td><kbd>R</kbd> <kbd>V</kbd> or wheel</td><td>Right stick</td></tr>
+          <tr><th>Throttle</th><td><kbd>R</kbd> <kbd>H</kbd> or wheel</td><td>Right stick</td></tr>
           <tr><th>Afterburner</th><td><kbd>Shift</kbd></td><td>A or RB</td></tr>
           <tr><th>Airbrake</th><td><kbd>Ctrl</kbd> or <kbd>Z</kbd></td><td>LT</td></tr>
+          <tr><th>Cobra</th><td>hold <kbd>V</kbd></td><td>Left stick click</td></tr>
+          <tr><th>Gear and hook</th><td><kbd>G</kbd></td><td>D-pad down</td></tr>
           <tr><th>Cannon</th><td><kbd>Space</kbd> or left click</td><td>RT</td></tr>
           <tr><th>Missile</th><td><kbd>F</kbd> or right click</td><td>B</td></tr>
+          <tr><th>Glide bomb</th><td><kbd>B</kbd></td><td>D-pad up</td></tr>
           <tr><th>Flares</th><td><kbd>X</kbd></td><td>LB</td></tr>
           <tr><th>Next target</th><td><kbd>T</kbd></td><td>Y</td></tr>
           <tr><th>Camera</th><td><kbd>C</kbd></td><td>Right stick click</td></tr>

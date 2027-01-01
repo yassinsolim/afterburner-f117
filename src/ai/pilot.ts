@@ -4,6 +4,7 @@ import { steerToward } from '../physics/autopilot';
 import { type Controls, type FlightBody, neutralControls, stallSpeed } from '../physics/flight';
 import { leadPoint } from '../weapons/guidance';
 import { VULCAN } from '../weapons/missile';
+import type { HumanFactors } from './human';
 
 export type AiState = 'patrol' | 'pursue' | 'attack' | 'evade' | 'defend' | 'extend' | 'recover';
 
@@ -44,11 +45,11 @@ export function nextState(state: AiState, s: AiSense, time: number): AiState {
   }
 }
 
-/** Foe behind us, close, and pointing at us. */
-export function isTailed(own: FlightBody, foe: FlightBody): boolean {
+/** Foe behind us, within `reach`, and pointing at us. */
+export function isTailed(own: FlightBody, foe: FlightBody, reach = 1900): boolean {
   toFoe.subVectors(foe.pos, own.pos);
   const range = toFoe.length();
-  if (range > 1900) return false;
+  if (range > reach) return false;
   const behind = angleBetween(toFoe, own.forward(nose)) > 2;
   return behind && angleBetween(toFoe.negate(), foe.forward(nose)) < 0.45;
 }
@@ -75,17 +76,22 @@ export class Pilot {
   trigger = false;
   wantMissile = false;
   wantFlares = false;
-  private evasion: Evasion = 'break';
+  /** The move he makes in the state `evade`. */
+  evasion: Evasion = 'break';
   private evadeSide = 1;
   private flareTimer = 0;
   /** Whether this pilot thinks of flares for the present missile. */
   private alert = false;
   private burst = 0;
   private sinceDecision = 0;
+  /** Time left until a noticed change is acted on, or null when nothing has changed. */
+  private reacting: number | null = null;
 
+  /** `human` gives the pilot eyes, reactions and hands; without it he flies like a machine. */
   constructor(
     readonly skill: number,
     private readonly rand: Random,
+    readonly human: HumanFactors | null = null,
   ) {
     this.sinceDecision = rand() * 0.1;
   }
@@ -104,7 +110,18 @@ export class Pilot {
     return own.pos.y < world.ground(own.pos.x, own.pos.z) + 110;
   }
 
-  update(own: FlightBody, foe: FlightBody | null, missileTime: number, missileFrom: Vector3 | null, world: PilotWorld, dt: number, mayAttack = true): void {
+  update(
+    own: FlightBody,
+    enemy: FlightBody | null,
+    missileTime: number,
+    missileFrom: Vector3 | null,
+    world: PilotWorld,
+    dt: number,
+    mayAttack = true,
+  ): void {
+    const { human } = this;
+    const style = human?.persona.style;
+    const foe = enemy && human ? human.see(enemy, own, dt) : enemy;
     this.time += dt;
     this.flareTimer -= dt;
     this.trigger = false;
@@ -120,19 +137,25 @@ export class Pilot {
     const range = foe ? toFoe.length() : Infinity;
     const offNose = angleBetween(toFoe, own.forward(nose));
 
-    // Reaction time: decide ten times a second, not every step.
+    // Look around at a fixed rate, not every step. A machine acts at once, a person one reaction later.
     this.sinceDecision += dt;
-    if (this.sinceDecision > 0.1) {
+    if (this.reacting !== null) this.reacting -= dt;
+    if (this.sinceDecision > (human ? 0.03 : 0.1)) {
       this.sinceDecision = 0;
       const sense: AiSense = {
         range,
         offNose,
-        tailed: foe !== null && isTailed(own, foe),
+        tailed: foe !== null && isTailed(own, foe, human?.persona.wary),
         missileTime: missileTime < 2.5 + this.skill * 4 ? missileTime : Infinity,
         groundDanger: this.groundDanger(own, world),
       };
-      const next = nextState(this.state, sense, this.time);
-      if (next !== this.state) this.enter(next, own);
+      let next = nextState(this.state, sense, this.time);
+      // Boom and zoom: stay away long enough to get the height back.
+      if (style === 'zoom' && this.state === 'extend' && next === 'pursue' && this.time < 8 && range < 4200) next = 'extend';
+      if (next === this.state) this.reacting = null;
+      // The ground is no surprise: a pilot pulls in time for it.
+      else if (!human || next === 'recover' || (this.reacting !== null && this.reacting <= 0)) this.enter(next, own);
+      else this.reacting ??= human.newReaction();
     }
 
     const far = Math.hypot(own.pos.x, own.pos.z) > world.arena;
@@ -163,6 +186,8 @@ export class Pilot {
         // Lead for guns when close, pure pursuit from afar.
         if (time < 0 || range > 2600) aim.copy(foe.pos);
         aim.sub(own.pos);
+        // Trade the distance for height, to come down from above.
+        if (style === 'zoom' && range > 2600 && own.pos.y < Math.min(foe.pos.y + 900, 6500)) aim.y += range * 0.35;
         if (far) aim.copy(own.pos).negate().setY(0);
         steerToward(own, aim, c);
         const overtake = own.airspeed - foe.airspeed;
@@ -178,6 +203,11 @@ export class Pilot {
         c.burner = range > 1800 || own.airspeed < 170;
         c.brake = range < 700 && overtake > 45 && own.airspeed > 160;
         c.throttle = range < 900 && overtake > 10 ? 0.45 : 1;
+        if (human?.lapse && range < 1500) {
+          // Target fixation: the throttle stays forward and he flies past.
+          c.brake = false;
+          c.throttle = 1;
+        }
         const error = angleBetween(aim, own.forward(nose));
         this.burst -= dt;
         if (this.burst < -1.1 - (1 - this.skill) * 1.6) this.burst = 0.5 + this.rand() * 0.7;
@@ -187,7 +217,9 @@ export class Pilot {
       }
       case 'evade':
         this.evade(own, far);
-        if (this.flareTimer <= 0 && this.skill > 0.6 && range < 1200 && this.rand() < dt * 0.25) this.dropFlares();
+        if (this.flareTimer <= 0 && range < 1200 && (style === 'break' || this.skill > 0.6) && this.rand() < dt * (style === 'break' ? 0.7 : 0.25)) {
+          this.dropFlares();
+        }
         break;
       case 'defend': {
         // Put the missile on the wing and pull, with heat behind.
@@ -207,7 +239,7 @@ export class Pilot {
       case 'extend':
         aim.copy(own.vel).setY(0).normalize();
         if (far) aim.copy(own.pos).negate().setY(0).normalize();
-        aim.y = own.pos.y < 900 ? 0.3 : -0.05;
+        aim.y = style === 'zoom' && own.pos.y < 6500 && own.airspeed > 170 ? 0.6 : own.pos.y < 900 ? 0.3 : -0.05;
         steerToward(own, aim, c);
         c.burner = true;
         break;
@@ -218,6 +250,7 @@ export class Pilot {
       c.brake = false;
       c.pitch = Math.min(c.pitch, 0.3);
     }
+    human?.fly(own, c, dt);
   }
 
   private dropFlares(): void {
@@ -228,12 +261,20 @@ export class Pilot {
   private enter(next: AiState, own: FlightBody): void {
     this.state = next;
     this.time = 0;
-    if (next === 'defend') this.alert = this.rand() < 0.25 + 0.7 * this.skill;
+    this.reacting = null;
+    const style = this.human?.persona.style;
+    if (next === 'defend') this.alert = this.rand() < (style === 'break' ? 0.97 : 0.25 + 0.7 * this.skill);
     if (next !== 'evade') return;
     this.evadeSide = this.rand() < 0.5 ? -1 : 1;
     const pick = this.rand();
-    this.evasion =
-      own.pos.y > 1800 && pick < 0.25 ? 'dive' : pick < 0.5 ? 'barrel' : pick < 0.72 && this.skill > 0.4 ? 'scissors' : 'break';
+    // Each style has the move it nearly always makes; the rest of the time he does something else.
+    if (style === 'scissors' && pick < 0.8) this.evasion = 'scissors';
+    else if (style === 'zoom' && pick < 0.8) this.evasion = own.pos.y > 1800 ? 'dive' : 'break';
+    else if (style === 'break' && pick < 0.8) this.evasion = 'break';
+    else {
+      const other = this.rand();
+      this.evasion = own.pos.y > 1800 && other < 0.25 ? 'dive' : other < 0.5 ? 'barrel' : other < 0.72 && this.skill > 0.4 ? 'scissors' : 'break';
+    }
   }
 
   private evade(own: FlightBody, far: boolean): void {

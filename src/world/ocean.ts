@@ -13,7 +13,7 @@ import {
 } from 'three';
 import { ATMOSPHERE_GLSL, atmosphere } from '../render/atmosphere';
 import { noiseTexture } from '../render/noise';
-import type { CarrierPlace } from '../missions/missions';
+import type { CarrierPlace } from '../carrier/deck';
 import type { Terrain } from './terrain';
 
 const RINGS = 150;

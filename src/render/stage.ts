@@ -30,15 +30,19 @@ import { missileGeometry } from '../aircraft/models';
 import type { JetId } from '../aircraft/specs';
 import { JetView, type Livery } from '../aircraft/view';
 import { clamp, lerp, smoothstep } from '../core/math';
-import { Craft, type SimEvent } from '../game/sim';
-import { type CarrierPlace, CanyonMission, type Mission, MISSIONS, type SkyId } from '../missions/missions';
+import { Craft, type Sim, type SimEvent } from '../game/sim';
+import { CARRIER, CATAPULT, type CarrierPlace, type FlightDeck, GEAR_HEIGHT, HOOK } from '../carrier/deck';
+import { CanyonMission, CarrierMission, type Mission, MISSIONS, type SkyId } from '../missions/missions';
+import { neutralControls } from '../physics/flight';
 import { flareIntensity } from '../weapons/guidance';
+import { radarRange } from '../weapons/radar';
 import type { Missile } from '../weapons/missile';
 import { Archipelago, Canyon, scatterIslands } from '../world/terrain';
+import { CarrierView } from '../world/carrierView';
 import { GateView } from '../world/gatesView';
 import { Ocean } from '../world/ocean';
 import { Clouds, createSkyDome } from '../world/sky';
-import { type CarrierView, createCarrier, SiteView } from '../world/structures';
+import { SiteView } from '../world/structures';
 import { createTerrainMesh } from '../world/terrainMesh';
 import { atmosphere, setSky, withAtmosphere } from './atmosphere';
 import { createCockpit, type Cockpit } from './cockpit';
@@ -236,22 +240,24 @@ class Surroundings {
     if (canyon) this.clouds.mesh.position.set(0, 0, 0);
     scene.add(this.clouds.mesh);
     if (carrierAt) {
-      this.carrier = createCarrier(carrierAt);
+      this.carrier = new CarrierView(carrierAt);
       scene.add(this.carrier.root);
     }
   }
 
-  update(camera: Vector3, focus: Vector3, time: number): void {
+  /** `sim` is null in the showroom. */
+  update(camera: Vector3, focus: Vector3, time: number, dt: number, sim: Sim | null): void {
     atmosphere.uTime.value = time;
     this.ocean.follow(camera.x, camera.z);
     this.clouds.update(camera);
     this.sun.target.position.copy(focus);
     this.sun.position.copy(focus).addScaledVector(atmosphere.uSunDir.value, 40);
-    this.carrier?.update(time);
+    this.carrier?.update(time, dt, sim?.deck ?? null, sim?.player.body ?? null);
   }
 
   dispose(): void {
     this.ocean.dispose();
+    this.carrier?.dispose();
     this.environment.dispose();
     this.sun.dispose();
     this.scene.traverse((o) => {
@@ -281,6 +287,7 @@ const forwardAxis = new Vector3(0, 0, -1);
 
 const MAX_TRACERS = 400;
 const DEBRIS = 120;
+const MAX_BOMBS = 16;
 
 /** Turns the state of a mission into a picture. Reads the sim, never changes it. */
 export class MissionView {
@@ -298,6 +305,9 @@ export class MissionView {
   private readonly tracers: InstancedMesh;
   private readonly debris: InstancedMesh;
   private readonly chunks: { pos: Vector3; vel: Vector3; spin: Vector3; life: number; size: number }[] = [];
+  private readonly bombs: InstancedMesh;
+  private steamLeft = 0;
+  private steamDue = 0;
   private flareTimer = 0;
   private time = 0;
 
@@ -311,7 +321,7 @@ export class MissionView {
     this.world = new Surroundings(stage, MISSIONS[mission.info.id].sky, terrain, mission.carrier);
     this.scene = this.world.scene;
     this.addCraft(sim.player, jet, 'player');
-    this.sites = sim.sites.map((s) => new SiteView(s));
+    this.sites = sim.sites.map((s) => new SiteView(s, radarRange(sim.player.spec)));
     this.gates = mission.gates.map((g) => new GateView(g));
     for (const v of [...this.sites, ...this.gates]) this.scene.add(v.root);
     this.scene.add(this.glow.mesh, this.smoke.mesh);
@@ -330,7 +340,10 @@ export class MissionView {
     );
     this.debris.frustumCulled = false;
     this.debris.count = 0;
-    this.scene.add(this.tracers, this.debris);
+    this.bombs = new InstancedMesh(this.missileShape, this.missilePaint, MAX_BOMBS);
+    this.bombs.frustumCulled = false;
+    this.bombs.count = 0;
+    this.scene.add(this.tracers, this.debris, this.bombs);
     this.cockpit = createCockpit(this.scene.environment, this.world.sun);
   }
 
@@ -353,6 +366,7 @@ export class MissionView {
     for (const e of events) {
       if (e.type === 'explosion') this.explode(e.pos, e.size, e.water);
       else if (e.type === 'spark') this.glow.add({ pos: e.pos, life: 0.18, size: 2.4, grow: 8, color: [6, 3.4, 1.2], alpha: 1 });
+      else if (e.type === 'deck' && (e.event.type === 'touchdown' || e.event.type === 'wire')) this.touchdown(e.event.type === 'wire');
     }
   }
 
@@ -416,7 +430,7 @@ export class MissionView {
     this.time += dt;
     const { sim } = this.mission;
     for (const e of sim.enemies) {
-      if (!this.crafts.has(e)) this.addCraft(e, e.spec.id, e.callsign.startsWith('CRIMSON') ? 'crimson' : 'bandit');
+      if (!this.crafts.has(e)) this.addCraft(e, e.spec.id, e.ace ? 'crimson' : 'bandit');
     }
     for (const [c, v] of this.crafts) {
       if (c !== sim.player && !sim.enemies.includes(c)) {
@@ -426,6 +440,8 @@ export class MissionView {
       this.syncCraft(c, v, alpha, dt, camera, cockpitView);
     }
     this.syncMissiles(alpha, dt);
+    this.syncBombs(alpha);
+    if (sim.deck) this.steam(sim.deck, dt);
     this.syncTracers();
     this.syncDebris(dt);
 
@@ -442,13 +458,13 @@ export class MissionView {
     this.glow.update(dt);
     this.smoke.update(dt);
     for (const s of this.sites) s.update(this.time, sim.player.pos);
-    if (this.mission instanceof CanyonMission) {
+    if (this.mission instanceof CanyonMission || this.mission instanceof CarrierMission) {
       const { next, passed } = this.mission;
       this.gates.forEach((g, i) => g.update(i < next ? (passed[i] ? 'passed' : 'missed') : i === next ? 'next' : 'ahead', dt));
     }
     const p = sim.player.body;
     pos.lerpVectors(p.prevPos, p.pos, alpha);
-    this.world.update(camera, pos, this.time);
+    this.world.update(camera, pos, this.time, dt, sim);
     this.cockpit.update(sim.player, this.time);
   }
 
@@ -525,6 +541,51 @@ export class MissionView {
     }
   }
 
+  private syncBombs(alpha: number): void {
+    const { bombs } = this.mission.sim;
+    const count = Math.min(bombs.length, MAX_BOMBS);
+    for (let i = 0; i < count; i++) {
+      const b = bombs[i];
+      quat.setFromUnitVectors(forwardAxis, dir.copy(b.vel).normalize());
+      this.bombs.setMatrixAt(i, matrix.compose(pos.lerpVectors(b.prevPos, b.pos, alpha), quat, scaleVec.set(2, 2, 1.25)));
+    }
+    this.bombs.count = count;
+    this.bombs.instanceMatrix.needsUpdate = true;
+  }
+
+  /** Steam from the catapult slot: a wisp while it waits, a wall behind the shuttle during the stroke. */
+  private steam(deck: FlightDeck, dt: number): void {
+    this.steamLeft = deck.state === 'stroke' ? 7 : Math.max(0, this.steamLeft - dt);
+    const ready = deck.state === 'ready';
+    if (!ready && this.steamLeft === 0) return;
+    this.steamDue += dt * (ready ? 26 : deck.state === 'stroke' ? 170 : 9 * this.steamLeft);
+    while (this.steamDue > 1) {
+      this.steamDue--;
+      const back = ready ? Math.random() * 14 - 7 : Math.random() * deck.stroke * CATAPULT.stroke;
+      pos.set(deck.at.x + CATAPULT.x + Math.random() * 1.6 - 0.8, CARRIER.deck + 0.3, deck.at.z + CATAPULT.start - 4 - back);
+      vel.set(Math.random() * 3 - 1, 1.5 + Math.random() * 2.5, 4 + Math.random() * 5);
+      this.smoke.add({ pos, vel, life: 1.6 + Math.random() * 1.6, size: 0.7, grow: 2.3, color: [0.93, 0.95, 0.97], alpha: ready ? 0.3 : 0.42, drag: 0.5, rise: 1.2 });
+    }
+  }
+
+  /** Rubber smoke and, from the hook, sparks. */
+  private touchdown(hooked: boolean): void {
+    const b = this.mission.sim.player.body;
+    for (let i = 0; i < 16; i++) {
+      pos.set(i % 2 ? 2.4 : -2.4, -GEAR_HEIGHT, 1.5).applyQuaternion(b.quat).add(b.pos);
+      vel.copy(b.vel).multiplyScalar(Math.random() * 0.35).setY(1 + Math.random() * 2);
+      this.smoke.add({ pos, vel, life: 1 + Math.random(), size: 0.8, grow: 3, color: [0.75, 0.76, 0.8], alpha: 0.4, drag: 0.2, rise: 1 });
+    }
+    if (!hooked) return;
+    for (let i = 0; i < 30; i++) {
+      pos.copy(HOOK).applyQuaternion(b.quat).add(b.pos);
+      vel.copy(b.vel).multiplyScalar(0.3 + Math.random() * 0.5);
+      vel.x += Math.random() * 16 - 8;
+      vel.y = Math.random() * 9;
+      this.glow.add({ pos, vel, life: 0.3 + Math.random() * 0.5, size: 0.22, grow: -0.2, color: [8, 4.5, 1.4], alpha: 1, drag: 0.3, rise: -14 });
+    }
+  }
+
   private syncTracers(): void {
     const { bullets } = this.mission.sim;
     const camera = this.stage.camera.position;
@@ -578,7 +639,7 @@ export class Showroom {
   private jet: JetView | null = null;
   private time = 0;
   private spin = 0.62;
-  private readonly controls = { pitch: 0, roll: 0, yaw: 0, throttle: 1, burner: true, brake: false };
+  private readonly controls = { ...neutralControls(), throttle: 1, burner: true };
 
   constructor(private readonly stage: Stage) {
     const islands = scatterIslands(117, 12, 13000, 3800);
@@ -617,9 +678,10 @@ export class Showroom {
     this.mount.position.y = 150 + Math.sin(t * 0.9) * 0.35;
     this.controls.roll = Math.cos(t * 0.43) * 0.35;
     this.controls.pitch = Math.sin(t * 0.7) * 0.3;
-    this.jet?.update(this.controls, { spool: 1, burner: lerp(0.55, 1, clamp(0.5 + Math.sin(t * 0.5), 0, 1)), g: 1, mach: 0.7, brake: 0 }, t, dt);
+    const burner = lerp(0.55, 1, clamp(0.5 + Math.sin(t * 0.5), 0, 1));
+    this.jet?.update(this.controls, { spool: 1, burner, g: 1, mach: 0.7, brake: 0, gear: 0 }, t, dt);
     this.world.ocean.drift(0, -t * 190);
-    this.world.update(camera.position, this.mount.position, t);
+    this.world.update(camera.position, this.mount.position, t, dt, null);
   }
 
   /** The sky uniforms are shared, so a mission leaves its own behind. */

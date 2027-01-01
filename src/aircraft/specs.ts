@@ -12,10 +12,13 @@ export interface JetSpec {
   frame: Airframe;
   /** 1 = ordinary fighter; lower shortens the range at which seekers and radars see it. */
   signature: number;
+  /** Reach of search radars against it; 1 = not a stealth aircraft. */
+  radarProfile: number;
   hull: number;
   missiles: number;
   flares: number;
   rounds: number;
+  bombs: number;
   /** Menu bars, 0..1. */
   ratings: { speed: number; agility: number; stealth: number; payload: number };
   /** Muzzle, missile rails and wingtips in body space. */
@@ -31,7 +34,7 @@ export const JETS: Record<JetId, JetSpec> = {
     name: 'F-117X',
     nickname: 'Nighthawk',
     role: 'Stealth strike',
-    blurb: 'Faceted and matte. Enemy seekers need three times as long to lock it, and it carries the most missiles.',
+    blurb: 'Faceted and matte. Search radars see it from 45% less far, seekers need three times as long, and it carries the most weapons.',
     frame: {
       mass: 17500,
       wingArea: 78,
@@ -46,14 +49,16 @@ export const JETS: Record<JetId, JetSpec> = {
       rollRate: 3.1,
       yawRate: 0.3,
       gLimit: 8,
-      cobraAngle: 0,
+      cobraAngle: 72 * DEG,
       vectoring: 0,
     },
     signature: 0.3,
+    radarProfile: 0.55,
     hull: 110,
     missiles: 28,
     flares: 64,
     rounds: 900,
+    bombs: 10,
     ratings: { speed: 0.62, agility: 0.6, stealth: 1, payload: 1 },
     gun: [0, -0.5, -7],
     rails: [
@@ -86,14 +91,16 @@ export const JETS: Record<JetId, JetSpec> = {
       rollRate: 4.2,
       yawRate: 0.4,
       gLimit: 10,
-      cobraAngle: 48 * DEG,
+      cobraAngle: 82 * DEG,
       vectoring: 0.45,
     },
     signature: 0.6,
+    radarProfile: 1,
     hull: 100,
     missiles: 22,
     flares: 56,
     rounds: 960,
+    bombs: 6,
     ratings: { speed: 1, agility: 0.88, stealth: 0.7, payload: 0.72 },
     gun: [1.5, 0.45, -2.6],
     rails: [
@@ -111,7 +118,7 @@ export const JETS: Record<JetId, JetSpec> = {
     name: 'SU-57X',
     nickname: 'Felon',
     role: 'Super-manoeuvrable',
-    blurb: 'Hold the airbrake and pull: the nose goes past vertical while the jet keeps flying forward.',
+    blurb: 'The widest cobra of the three: the nose goes past vertical while the jet keeps flying forward.',
     frame: {
       mass: 20000,
       wingArea: 84,
@@ -126,14 +133,16 @@ export const JETS: Record<JetId, JetSpec> = {
       rollRate: 3.9,
       yawRate: 0.5,
       gLimit: 9.5,
-      cobraAngle: 105 * DEG,
+      cobraAngle: 90 * DEG,
       vectoring: 0.7,
     },
     signature: 0.8,
+    radarProfile: 1,
     hull: 105,
     missiles: 24,
     flares: 56,
     rounds: 840,
+    bombs: 6,
     ratings: { speed: 0.88, agility: 1, stealth: 0.45, payload: 0.82 },
     gun: [0.9, 0.3, -6],
     rails: [

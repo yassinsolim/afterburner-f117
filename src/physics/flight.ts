@@ -1,7 +1,18 @@
 import { Matrix4, Quaternion, Vector3 } from 'three';
-import { clamp, damp, GRAVITY, smoothstep } from '../core/math';
+import { clamp, damp, DEG, GRAVITY, KNOTS, smoothstep } from '../core/math';
 import { density, SEA_DENSITY, speedOfSound } from './atmosphere';
 
+/** Cobra: its own key, or airbrake and full back stick, below this speed in m/s. */
+export const COBRA_SPEED = 380 / KNOTS;
+/** Too slow to start one, and where a running one ends. */
+const COBRA_ENTRY = 80;
+const COBRA_EXIT = 42;
+/** Angle of attack of a carrier approach, and what the flaps add that come down with the gear. */
+export const ON_SPEED_AOA = 8.1 * DEG;
+export const FLAP_LIFT = 0.28;
+export const GEAR_DRAG = 0.035;
+/** Seconds for the gear, flaps and hook to travel. */
+const GEAR_TIME = 1.8;
 /** Body axes: -Z forward, +X right wing, +Y up. World: +Y up, -Z north, metres. */
 
 export const STEP = 1 / 120;
@@ -25,7 +36,7 @@ export interface Airframe {
   rollRate: number;
   yawRate: number;
   gLimit: number;
-  /** Angle of attack allowed with airbrake and full back stick; 0 when the airframe cannot do it. */
+  /** Angle of attack held in a cobra; 0 when the airframe cannot do it. */
   cobraAngle: number;
   /** Share of pitch control that stays with no airflow, from thrust vectoring. */
   vectoring: number;
@@ -42,6 +53,8 @@ export interface Controls {
   throttle: number;
   burner: boolean;
   brake: boolean;
+  /** Asks for a cobra by itself, without airbrake and stick. */
+  cobra: boolean;
 }
 
 export const neutralControls = (): Controls => ({
@@ -51,6 +64,7 @@ export const neutralControls = (): Controls => ({
   throttle: 0.8,
   burner: false,
   brake: false,
+  cobra: false,
 });
 
 /** Lift coefficient: linear up to the stall angle, then a drop to flat-plate lift. */
@@ -73,10 +87,16 @@ export function dragCoefficient(frame: Airframe, aoa: number, mach: number, brak
   );
 }
 
-/** Speed below which the wing cannot carry the weight in level flight, m/s. */
-export function stallSpeed(frame: Airframe, altitude: number): number {
-  const peak = frame.liftSlope * frame.stallAngle;
+/** Speed below which the wing cannot carry the weight in level flight, m/s. `gear` also lowers the flaps, 0..1. */
+export function stallSpeed(frame: Airframe, altitude: number, gear = 0): number {
+  const peak = frame.liftSlope * frame.stallAngle + gear * FLAP_LIFT;
   return Math.sqrt((2 * frame.mass * GRAVITY) / (density(altitude) * frame.wingArea * peak));
+}
+
+/** Speed at which level flight with gear and flaps down needs the angle of attack of an approach, m/s. */
+export function onSpeed(frame: Airframe, altitude: number): number {
+  const lift = frame.liftSlope * ON_SPEED_AOA + FLAP_LIFT;
+  return Math.sqrt((2 * frame.mass * GRAVITY) / (density(altitude) * frame.wingArea * lift));
 }
 
 const bodyVel = new Vector3();
@@ -108,6 +128,11 @@ export class FlightBody {
   spool = 0.8;
   burner = 0;
   brake = 0;
+  /** Gear, flaps and hook: the lever, and the travel 0..1. */
+  gearDown = false;
+  gear = 0;
+  /** Nose held past the stall on purpose. */
+  cobra = false;
   aoa = 0;
   slip = 0;
   /** Load along the pilot's spine in G; 1 in level flight. */
@@ -129,6 +154,8 @@ export class FlightBody {
     this.vel.copy(direction).normalize().multiplyScalar(speed);
     this.airspeed = speed;
     this.pitchRate = this.rollRate = this.yawRate = 0;
+    this.gear = this.gearDown ? 1 : 0;
+    this.cobra = false;
     this.prevPos.copy(this.pos);
     this.prevQuat.copy(this.quat);
   }
@@ -162,7 +189,7 @@ export class FlightBody {
     this.prevPos.copy(this.pos);
     this.prevQuat.copy(this.quat);
 
-    const pitch = clamp(input.pitch, -1, 1);
+    const pitch = input.cobra ? 1 : clamp(input.pitch, -1, 1);
     const altitude = this.pos.y;
     const rho = density(altitude);
     const speed = this.vel.length();
@@ -172,7 +199,10 @@ export class FlightBody {
 
     this.spool = damp(this.spool, input.burner ? 1 : clamp(input.throttle, 0, 1), 1.6, dt);
     this.burner = damp(this.burner, input.burner && this.spool > 0.85 ? 1 : 0, 4, dt);
-    this.brake = damp(this.brake, input.brake ? 1 : 0, 6, dt);
+    const asked = f.cobraAngle > 0 && (input.cobra || (input.brake && pitch > 0.8));
+    this.cobra = asked && speed > (this.cobra ? COBRA_EXIT : COBRA_ENTRY) && speed < COBRA_SPEED;
+    this.brake = damp(this.brake, input.brake || this.cobra ? 1 : 0, 6, dt);
+    this.gear = clamp(this.gear + ((this.gearDown ? 1 : -1) * dt) / GEAR_TIME, 0, 1);
 
     bodyVel.copy(this.vel).applyQuaternion(turn.copy(this.quat).conjugate());
     this.aoa = speed > 1 ? Math.atan2(-bodyVel.y, -bodyVel.z) : 0;
@@ -184,8 +214,8 @@ export class FlightBody {
 
     // Forces.
     const qs = pressure * f.wingArea;
-    const liftForce = qs * liftCoefficient(f, this.aoa);
-    const dragForce = qs * dragCoefficient(f, this.aoa, this.mach, this.brake);
+    const liftForce = qs * (liftCoefficient(f, this.aoa) + this.gear * FLAP_LIFT);
+    const dragForce = qs * (dragCoefficient(f, this.aoa, this.mach, this.brake) + this.gear * GEAR_DRAG);
     force.set(0, 0, 0);
     if (speed > 1) {
       flow.copy(this.vel).divideScalar(speed);
@@ -199,14 +229,14 @@ export class FlightBody {
     this.g = force.dot(up) / (f.mass * GRAVITY);
 
     // Fly-by-wire.
-    const cobra = f.cobraAngle > 0 && input.brake && pitch > 0.8 && speed < 290;
+    const { cobra } = this;
     const authority = clamp(pressure / 5200, 0, 1);
     const pitchPower = Math.max(authority, f.vectoring * Math.max(this.spool, 0.5));
     const gRate = (f.gLimit * GRAVITY) / Math.max(speed, 60);
     this.maxPitchRate = (cobra ? f.pitchRate * 1.5 : Math.min(f.pitchRate, gRate)) * pitchPower;
     const angleLimit = cobra ? f.cobraAngle : f.stallAngle * 1.06;
     const pathRate = liftForce / (f.mass * Math.max(speed, 40));
-    let pitchCommand = pitch * this.maxPitchRate * (pitch < 0 ? 0.5 : 1);
+    let pitchCommand = (input.cobra && !cobra ? 0 : pitch) * this.maxPitchRate * (pitch < 0 ? 0.5 : 1);
     // Above the limit this pushes the nose back to the airflow: the stall break.
     const ceiling = clamp((angleLimit - this.aoa) * 4, -1.1, 4) + Math.max(pathRate, 0);
     const floor = clamp((-0.6 * f.stallAngle - this.aoa) * 4, -4, 1.1) + Math.min(pathRate, 0);
@@ -216,7 +246,7 @@ export class FlightBody {
     this.pitchRate = damp(this.pitchRate, pitchCommand, 7, dt);
     this.rollRate = damp(this.rollRate, rollCommand, 8, dt);
     this.yawRate = damp(this.yawRate, yawCommand, 5, dt);
-    this.stalled = !cobra && (Math.abs(this.aoa) > f.stallAngle * 1.1 || speed < stallSpeed(f, altitude));
+    this.stalled = !cobra && (Math.abs(this.aoa) > f.stallAngle * 1.1 || speed < stallSpeed(f, altitude, this.gear));
 
     // Integrate: velocity first, then position with the new velocity.
     force.divideScalar(f.mass);

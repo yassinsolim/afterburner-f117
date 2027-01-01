@@ -1,12 +1,14 @@
 import { clamp } from '../core/math';
 import type { Action } from './input';
 
+type Hold = 'gun' | 'burner' | 'brake' | 'cobra';
+
 /** On-screen stick, throttle and buttons. */
 export class TouchPad {
   x = 0;
   y = 0;
   throttle: number | null = null;
-  readonly held = new Set<'gun' | 'burner' | 'brake'>();
+  readonly held = new Set<Hold>();
 
   constructor(root: HTMLElement, onAction: (a: Action) => void) {
     const stick = root.querySelector<HTMLElement>('#stick')!;
@@ -33,7 +35,7 @@ export class TouchPad {
       lever.style.setProperty('--level', String(this.throttle));
     });
     for (const b of root.querySelectorAll<HTMLElement>('[data-hold]')) {
-      const name = b.dataset.hold as 'gun' | 'burner' | 'brake';
+      const name = b.dataset.hold as Hold;
       this.track(b, (_, down) => {
         b.classList.toggle('on', down);
         if (down) this.held.add(name);

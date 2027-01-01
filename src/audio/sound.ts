@@ -230,6 +230,22 @@ export class Sound {
       case 'spoofed':
         this.chime([1320, 990]);
         break;
+      case 'bomb':
+        this.burst({ type: 'lowpass', from: 500, to: 90, length: 0.25, gain: 0.9 });
+        break;
+      case 'alarm':
+        this.chime([740, 520, 740, 520]);
+        this.say('Radar! They see us!', 6);
+        break;
+      case 'deck':
+        if (e.event.type === 'shot') {
+          this.burst({ type: 'bandpass', from: 700, to: 3200, length: 2.4, gain: 1.3 });
+          this.burst({ type: 'lowpass', from: 260, to: 50, length: 2.2, gain: 1.4, rate: 0.5 });
+        } else if (e.event.type === 'touchdown' || e.event.type === 'wire') {
+          this.burst({ type: 'lowpass', from: 420, to: 50, length: 0.5, gain: 1.4, rate: 0.6 });
+          this.burst({ type: 'bandpass', from: 3400, to: 1500, length: e.event.type === 'wire' ? 1.8 : 0.3, gain: 0.5 });
+        } else if (e.event.type === 'bolter') this.say('Bolter! Bolter! Bolter!');
+        break;
     }
   }
 
