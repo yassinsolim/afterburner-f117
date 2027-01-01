@@ -319,9 +319,9 @@ if (wanted('stealth')) {
   await page.screenshot({ path: join(SHOTS, 'stealth-radar.png') });
   d = await fly(page, 60, (x) => x.sight.startsWith('BUNKER'), undefined, run);
   check(`${at} the sight finds the bunker`, d.sight.startsWith('BUNKER'), `${d.sight} at ${d.range} m`);
-  await page.screenshot({ path: join(SHOTS, 'stealth-ccip.png') });
   await page.keyboard.press('b');
   await page.waitForFunction((n) => Number(document.querySelector('#hud').dataset.bombs) < n, Number(start.bombs));
+  await page.screenshot({ path: join(SHOTS, 'stealth-ccip.png') });
   await page.screenshot({ path: join(SHOTS, 'stealth-bomb.png') });
   d = await fly(page, 25, (x) => x.progress.includes('1/4'), undefined, run);
   await page.screenshot({ path: join(SHOTS, 'stealth-hit.png') });
